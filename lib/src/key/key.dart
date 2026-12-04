@@ -48,12 +48,28 @@ abstract class KeepKey<T> with KeepCodecUtils {
   KeepStorage get externalStorage => storage ?? _keep.externalStorage;
 
   /// The [Keep] instance that manages this key's lifecycle and storage.
-  late Keep _keep;
+  Keep? _keepRef;
+
+  /// Whether this key has been bound to a [Keep] instance.
+  @internal
+  bool get isBound => _keepRef != null;
+
+  Keep get _keep {
+    final keep = _keepRef;
+    if (keep == null) {
+      throw StateError(
+        'KeepKey "$name" is not bound to a Keep instance. '
+        'Avoid declaring Keep keys as `late` fields; initialize them as '
+        'regular instance fields on your Keep subclass.',
+      );
+    }
+    return keep;
+  }
 
   @internal
   /// Internal method to bind this key to a [Keep] instance.
   // ignore: use_setters_to_change_properties
-  void bind(Keep keep) => _keep = keep;
+  void bind(Keep keep) => _keepRef = keep;
 
   /// The unique identifier or path of this key within the [Keep] storage.
   final String name;
@@ -77,8 +93,23 @@ abstract class KeepKey<T> with KeepCodecUtils {
   /// can be cleared without affecting the application's core state.
   final bool removable;
 
+  SubKeyManager<T>? _keys;
+
   /// Manages sub-key registration and persistence.
-  late final SubKeyManager<T> keys = SubKeyManager<T>(this);
+  SubKeyManager<T> get keys => _keys ??= SubKeyManager<T>(this);
+
+  /// Notifies active sub-key listeners and clears instantiated sub-keys
+  /// without lazily allocating a [SubKeyManager] if none was used.
+  @internal
+  void notifyAndClearSubKeys() => _keys?.notifyAndClearInstantiated();
+
+  /// Disposes the [SubKeyManager] (and any child sub-key managers) if one was
+  /// created for this key.
+  @internal
+  void disposeSubKeys() => _keys?.dispose();
+
+  /// Creates a bound sub-key instance without registering or emitting events.
+  KeepKey<T> _createSubKey(String subKeyName);
 
   /// Creates a sub-key by appending [subKeyName] to the current [name].
   KeepKey<T> call(String subKeyName);

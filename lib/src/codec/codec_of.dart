@@ -11,16 +11,25 @@ part of 'codec.dart';
 /// final entry = codec.decode();
 /// ```
 class KeepCodecOf with KeepCodecUtils {
-  /// Creates a codec wrapper by reading version from [bytes].
+  /// Creates a codec wrapper by detecting the format and version from [bytes].
   ///
-  /// The bytes are unShifted once and cached for subsequent operations.
+  /// Modern formats (v3+) start with [KeepCodec.magicByte] and are kept
+  /// unshifted with zero copy. Legacy formats (v1/v2) are unshifted once and
+  /// cached for subsequent operations.
   KeepCodecOf(Uint8List bytes) {
-    _data = bytes.isEmpty ? Uint8List(0) : unShiftBytes(bytes);
-
-    codec = _data.isEmpty ? KeepCodec.current : KeepCodec.forVersion(_data[0]);
+    if (bytes.isEmpty) {
+      _data = Uint8List(0);
+      codec = KeepCodec.current;
+    } else if (bytes.length >= 2 && bytes[0] == KeepCodec.magicByte) {
+      _data = bytes;
+      codec = KeepCodec.forVersion(bytes[1]);
+    } else {
+      _data = unShiftBytes(bytes);
+      codec = KeepCodec.forVersion(_data[0]);
+    }
   }
 
-  /// The unShifted payload bytes.
+  /// The decoded-ready payload bytes (unshifted for legacy v1/v2, raw for v3+).
   late final Uint8List _data;
 
   /// The selected codec instance for this payload.
@@ -35,7 +44,7 @@ class KeepCodecOf with KeepCodecUtils {
     required String keyName,
     required Object? value,
     required int flags,
-  }) => KeepCodec.current.encode(
+  }) => codec.encode(
     storeName: storeName,
     keyName: keyName,
     value: value,

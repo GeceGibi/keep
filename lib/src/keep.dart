@@ -55,11 +55,23 @@ class Keep with KeepCodecUtils {
   /// Binds all keys created before this [Keep] instance was fully constructed.
   void _bindPending() {
     for (final key in _pendingKeys) {
+      if (key.isBound) continue;
       key.bind(this);
       _registry[key.name] = key;
     }
     _pendingKeys.clear();
   }
+
+  /// Distinct custom [KeepStorage] instances attached to individual keys,
+  /// excluding [externalStorage] and [internalStorage] so they are not
+  /// initialized, cleared, flushed, or disposed twice.
+  Set<KeepStorage> get _customStorages => {
+    for (final key in _registry.values)
+      if (key.storage != null &&
+          !identical(key.storage, externalStorage) &&
+          !identical(key.storage, internalStorage))
+        key.storage!,
+  };
 
   /// The encrypter used for [KeepKeySecure].
   @internal
@@ -143,7 +155,7 @@ class Keep with KeepCodecUtils {
   static KeepKeyPlain<int> kInt(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     int? Function(Object? value)? fromStorage,
     Object? Function(int value)? toStorage,
@@ -164,7 +176,7 @@ class Keep with KeepCodecUtils {
   static KeepKeySecure<int> kIntSecure(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     int? Function(Object? value)? fromStorage,
     Object? Function(int value)? toStorage,
@@ -192,7 +204,7 @@ class Keep with KeepCodecUtils {
   static KeepKeyPlain<String> kString(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     String? Function(Object? value)? fromStorage,
     Object? Function(String value)? toStorage,
@@ -213,7 +225,7 @@ class Keep with KeepCodecUtils {
   static KeepKeySecure<String> kStringSecure(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     String? Function(Object? value)? fromStorage,
     Object? Function(String value)? toStorage,
@@ -239,11 +251,9 @@ class Keep with KeepCodecUtils {
   static KeepKeyPlain<bool> kBool(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     bool? Function(Object? value)? fromStorage,
-    // Callback signature takes the typed value positionally.
-    // ignore: avoid_positional_boolean_parameters
     Object? Function(bool value)? toStorage,
   }) {
     return _register(
@@ -262,11 +272,9 @@ class Keep with KeepCodecUtils {
   static KeepKeySecure<bool> kBoolSecure(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     bool? Function(Object? value)? fromStorage,
-    // Callback signature takes the typed value positionally.
-    // ignore: avoid_positional_boolean_parameters
     Object? Function(bool value)? toStorage,
   }) {
     return _register(
@@ -282,7 +290,8 @@ class Keep with KeepCodecUtils {
           }
           if (v is bool) return v;
           if (v == 'true' || v == 1) return true;
-          return false;
+          if (v == 'false' || v == 0) return false;
+          return null;
         },
       ),
     );
@@ -292,7 +301,7 @@ class Keep with KeepCodecUtils {
   static KeepKeyPlain<double> kDouble(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     double? Function(Object? value)? fromStorage,
     Object? Function(double value)? toStorage,
@@ -313,7 +322,7 @@ class Keep with KeepCodecUtils {
   static KeepKeySecure<double> kDoubleSecure(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     double? Function(Object? value)? fromStorage,
     Object? Function(double value)? toStorage,
@@ -341,7 +350,7 @@ class Keep with KeepCodecUtils {
   static KeepKeyPlain<Map<String, dynamic>> kMap(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     Map<String, dynamic>? Function(Object? value)? fromStorage,
     Object? Function(Map<String, dynamic> value)? toStorage,
@@ -367,7 +376,7 @@ class Keep with KeepCodecUtils {
   static KeepKeySecure<Map<String, dynamic>> kMapSecure(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     Map<String, dynamic>? Function(Object? value)? fromStorage,
     Object? Function(Map<String, dynamic> value)? toStorage,
@@ -393,7 +402,7 @@ class Keep with KeepCodecUtils {
   static KeepKeyPlain<List<T>> kList<T>(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     List<T>? Function(Object? value)? fromStorage,
     Object? Function(List<T> value)? toStorage,
@@ -419,7 +428,7 @@ class Keep with KeepCodecUtils {
   static KeepKeySecure<List<T>> kListSecure<T>(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     List<T>? Function(Object? value)? fromStorage,
     Object? Function(List<T> value)? toStorage,
@@ -445,7 +454,7 @@ class Keep with KeepCodecUtils {
   static KeepKeyPlain<Uint8List> kBytes(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     Uint8List? Function(Object? value)? fromStorage,
     Object? Function(Uint8List value)? toStorage,
@@ -475,7 +484,7 @@ class Keep with KeepCodecUtils {
   static KeepKeySecure<Uint8List> kBytesSecure(
     String name, {
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
     Uint8List? Function(Object? value)? fromStorage,
     Object? Function(Uint8List value)? toStorage,
@@ -507,7 +516,7 @@ class Keep with KeepCodecUtils {
     required T? Function(Object? value) fromStorage,
     required Object? Function(T value) toStorage,
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
   }) {
     return _register(
@@ -528,7 +537,7 @@ class Keep with KeepCodecUtils {
     required T? Function(Object? value) fromStorage,
     required Object? Function(T value) toStorage,
     bool removable = false,
-    bool useExternal = false,
+    bool? useExternal,
     KeepStorage? storage,
   }) {
     return _register(
@@ -573,6 +582,7 @@ class Keep with KeepCodecUtils {
       await Future.wait([
         internalStorage.init(this),
         externalStorage.init(this),
+        for (final storage in _customStorages) storage.init(this),
       ]);
 
       // Warn in debug builds when secure keys are used together with the
@@ -678,6 +688,7 @@ class Keep with KeepCodecUtils {
     await Future.wait([
       internalStorage.clearRemovable(),
       externalStorage.clearRemovable(),
+      for (final storage in _customStorages) storage.clearRemovable(),
     ]);
 
     // Invalidate the entire shared value cache rather than only the
@@ -694,7 +705,7 @@ class Keep with KeepCodecUtils {
       if (!onChangeController.isClosed) {
         onChangeController.add(key);
       }
-      key.keys.notifyAndClearInstantiated();
+      key.notifyAndClearSubKeys();
     }
   }
 
@@ -706,8 +717,11 @@ class Keep with KeepCodecUtils {
   Future<void> clear() async {
     await ensureInitialized;
 
-    await externalStorage.clear();
-    await internalStorage.clear();
+    await Future.wait([
+      Future<void>.sync(externalStorage.clear),
+      Future<void>.sync(internalStorage.clear),
+      for (final storage in _customStorages) Future<void>.sync(storage.clear),
+    ]);
 
     // Invalidate the entire shared value cache (see [valueCache]) so that
     // every live KeepKey instance — including sub-keys not present in
@@ -719,7 +733,7 @@ class Keep with KeepCodecUtils {
       if (!onChangeController.isClosed) {
         onChangeController.add(key);
       }
-      key.keys.notifyAndClearInstantiated();
+      key.notifyAndClearSubKeys();
     }
   }
 
@@ -738,7 +752,11 @@ class Keep with KeepCodecUtils {
   ///    consistent point.
   Future<void> flush() async {
     await ensureInitialized;
-    await Future.wait([internalStorage.flush(), externalStorage.flush()]);
+    await Future.wait([
+      internalStorage.flush(),
+      externalStorage.flush(),
+      for (final storage in _customStorages) storage.flush(),
+    ]);
   }
 
   /// Disposes resources held by this [Keep] instance.
@@ -748,8 +766,16 @@ class Keep with KeepCodecUtils {
   /// this when the [Keep] instance is no longer needed to prevent memory
   /// leaks.
   Future<void> dispose() async {
-    await onChangeController.close();
+    for (final key in _registry.values) {
+      key.disposeSubKeys();
+    }
+    if (!onChangeController.isClosed) {
+      await onChangeController.close();
+    }
     await internalStorage.dispose();
     await externalStorage.dispose();
+    for (final storage in _customStorages) {
+      await storage.dispose();
+    }
   }
 }

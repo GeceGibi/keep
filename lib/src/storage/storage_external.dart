@@ -253,8 +253,8 @@ class DefaultKeepExternalStorage extends KeepStorage {
         return null;
       }
 
-      // Read header chunk (515 bytes should cover max header size)
-      var readSize = 515;
+      // Read header chunk (516 bytes covers max v3 header: 6 + 255 + 255).
+      var readSize = 516;
       if (readSize > fileLen) readSize = fileLen;
 
       await handle.setPosition(0);

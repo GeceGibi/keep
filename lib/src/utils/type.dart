@@ -54,44 +54,4 @@ enum KeepType {
 
     return tNull;
   }
-
-  /// Parses the raw [value] to the expected type.
-  T? parse<T>(Object? value) {
-    if (value == null) {
-      return null;
-    }
-
-    switch (this) {
-      case .tNull:
-        return null;
-
-      case .tInt:
-        final parsed = value is int ? value : int.tryParse(value.toString());
-        return parsed as T?;
-
-      case .tDouble:
-        final parsed = value is double
-            ? value
-            : (value is num
-                  ? value.toDouble()
-                  : double.tryParse(value.toString()));
-        return parsed as T?;
-
-      case .tBool:
-        final parsed = value is bool ? value : (value == 'true' || value == 1);
-        return parsed as T?;
-
-      case .tString:
-        return value.toString() as T?;
-
-      case .tList:
-        return (value is List ? value : null) as T?;
-
-      case .tMap:
-        return (value is Map ? value : null) as T?;
-
-      case .tBytes:
-        return (value is Uint8List ? value : null) as T?;
-    }
-  }
 }

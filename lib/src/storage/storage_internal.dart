@@ -18,6 +18,7 @@ class KeepInternalStorage extends KeepStorage {
     _keep = keep;
     _rootFile = File('${keep.root.path}/main.keep');
 
+    final Uint8List bytes;
     try {
       if (!_rootFile.existsSync()) {
         await _rootFile.create(recursive: true);
@@ -26,11 +27,10 @@ class KeepInternalStorage extends KeepStorage {
         return;
       }
 
-      final bytes = await _rootFile.readAsBytes();
-
-      // Isolate logic for decoding
-      memory = await compute(_decodeAll, bytes);
+      bytes = await _rootFile.readAsBytes();
     } catch (error, stackTrace) {
+      // Never delete `main.keep` on filesystem/IO errors (e.g. permissions,
+      // transient locks, disk issues); surface the error to the caller.
       final exception = KeepException<dynamic>(
         'Failed to initialize internal storage',
         stackTrace: stackTrace,
@@ -38,11 +38,32 @@ class KeepInternalStorage extends KeepStorage {
       );
 
       keep.onError?.call(exception);
+      throw exception;
+    }
 
-      // Delete corrupted file and continue with empty memory
+    try {
+      // Isolate logic for decoding
+      memory = await compute(_decodeAll, bytes);
+    } catch (error, stackTrace) {
+      final exception = error is KeepException<dynamic>
+          ? error
+          : KeepException<dynamic>(
+              'Failed to decode internal storage',
+              stackTrace: stackTrace,
+              error: error,
+            );
+
+      keep.onError?.call(exception);
+
+      // Quarantine corrupted file instead of permanently deleting it, then
+      // recover with empty memory so the app can continue booting.
       try {
-        await _rootFile.delete();
-      } catch (_) {}
+        await _rootFile.rename('${_rootFile.path}.corrupt');
+      } catch (_) {
+        try {
+          await _rootFile.delete();
+        } catch (_) {}
+      }
 
       memory = {};
     }
@@ -174,10 +195,29 @@ class KeepInternalStorage extends KeepStorage {
     return memory.keys.toList();
   }
 
+  /// Magic header (`'KEEP'`) identifying modern unshifted `main.keep` files.
+  static const List<int> _containerMagic = [0x4B, 0x45, 0x45, 0x50];
+
+  /// Current `main.keep` container format version.
+  static const int _containerVersion = 3;
+
+  static bool _hasContainerMagic(Uint8List bytes) {
+    return bytes.length >= 5 &&
+        bytes[0] == _containerMagic[0] &&
+        bytes[1] == _containerMagic[1] &&
+        bytes[2] == _containerMagic[2] &&
+        bytes[3] == _containerMagic[3];
+  }
+
   /// Encodes all entries into a single binary block for file storage.
+  ///
+  /// Uses the unshifted `KEEP` v3 container format so entries encoded with
+  /// [KeepCodecV3] are written directly without redundant bit-rotation passes.
   static Uint8List _encodeAll(Map<String, KeepKeyValue> entries) {
     try {
-      final buffer = BytesBuilder();
+      final buffer = BytesBuilder()
+        ..add(_containerMagic)
+        ..addByte(_containerVersion);
 
       for (final entry in entries.values) {
         final payload = KeepCodec.current.encode(
@@ -197,7 +237,7 @@ class KeepInternalStorage extends KeepStorage {
             ..add(payload);
         }
       }
-      return KeepCodec.current.shiftBytes(buffer.toBytes());
+      return buffer.takeBytes();
     } catch (error, stackTrace) {
       throw KeepException<dynamic>(
         'Failed to encode batch',
@@ -208,15 +248,32 @@ class KeepInternalStorage extends KeepStorage {
   }
 
   /// Decodes a binary block into a map of entries.
+  ///
+  /// Transparently reads both modern unshifted `KEEP` v3 containers and legacy
+  /// bit-shifted v1/v2 `main.keep` files for seamless forward migration.
   static Map<String, KeepKeyValue> _decodeAll(Uint8List bytes) {
     if (bytes.isEmpty) {
       return {};
     }
 
     try {
-      final data = KeepCodec.current.unShiftBytes(bytes);
-      final map = <String, KeepKeyValue>{};
+      final Uint8List data;
       var offset = 0;
+
+      if (_hasContainerMagic(bytes)) {
+        final containerVersion = bytes[4];
+        if (containerVersion != _containerVersion) {
+          throw KeepException<dynamic>(
+            'Unsupported container version: $containerVersion',
+          );
+        }
+        data = bytes;
+        offset = 5;
+      } else {
+        data = KeepCodec.current.unShiftBytes(bytes);
+      }
+
+      final map = <String, KeepKeyValue>{};
 
       while (offset + 4 <= data.length) {
         final len =
@@ -231,7 +288,8 @@ class KeepInternalStorage extends KeepStorage {
           break;
         }
 
-        final entry = KeepCodec.of(data.sublist(offset, offset + len)).decode();
+        final frame = Uint8List.sublistView(data, offset, offset + len);
+        final entry = KeepCodec.of(frame).decode();
 
         if (entry != null) {
           map[entry.storeName] = entry;
@@ -241,6 +299,7 @@ class KeepInternalStorage extends KeepStorage {
       }
       return map;
     } catch (error, stackTrace) {
+      if (error is KeepException<dynamic>) rethrow;
       throw KeepException<dynamic>(
         'Failed to decode batch',
         stackTrace: stackTrace,

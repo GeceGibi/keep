@@ -88,8 +88,8 @@ void main() {
       expect(decoded!.version, 1); // Original was V1
       expect(decoded.value, {'name': 'ali', 'age': 25});
 
-      // 3. Re-encode with V2 (current)
-      final v2Encoded = KeepCodec.current.encode(
+      // 3. Re-encode with V2
+      final v2Encoded = KeepCodec.forVersion(2).encode(
         storeName: decoded.storeName,
         keyName: decoded.name,
         value: decoded.value,
@@ -98,7 +98,7 @@ void main() {
 
       // 4. Verify V2 decoding
       final v2Decoded = KeepCodec.forVersion(2).decode(
-        KeepCodec.current.unShiftBytes(v2Encoded!),
+        KeepCodec.forVersion(2).unShiftBytes(v2Encoded!),
       );
 
       expect(v2Decoded, isNotNull);
@@ -133,15 +133,15 @@ void main() {
       ];
 
       for (final test in testCases) {
-        final encoded = KeepCodec.current.encode(
+        final encoded = KeepCodec.forVersion(2).encode(
           storeName: 'test',
           keyName: test['name']! as String,
           value: test['value'],
           flags: 0,
         );
 
-        final decoded = KeepCodec.current.decode(
-          KeepCodec.current.unShiftBytes(encoded!),
+        final decoded = KeepCodec.forVersion(2).decode(
+          KeepCodec.forVersion(2).unShiftBytes(encoded!),
         );
 
         expect(

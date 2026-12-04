@@ -27,21 +27,24 @@ class KeepKeySecure<T> extends KeepKey<T> {
 
   static const int _isolateThreshold = 10 * 1024;
 
+  @override
+  KeepKeySecure<T> _createSubKey(String subKeyName) {
+    return KeepKeySecure<T>(
+        name: subKeyName,
+        removable: removable,
+        useExternal: useExternal,
+        storage: storage,
+        fromStorage: fromStorage,
+        toStorage: toStorage,
+      )
+      ..bind(_keep)
+      .._parent = this;
+  }
+
   /// Creates a sub-key by appending [subKeyName] to the current [name].
   @override
   KeepKeySecure<T> call(String subKeyName) {
-    final key =
-        KeepKeySecure<T>(
-            name: subKeyName,
-            removable: removable,
-            useExternal: useExternal,
-            storage: storage,
-            fromStorage: fromStorage,
-            toStorage: toStorage,
-          )
-          ..bind(_keep)
-          .._parent = this;
-
+    final key = _createSubKey(subKeyName);
     keys._register(key);
     return key;
   }

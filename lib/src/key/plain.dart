@@ -29,19 +29,22 @@ class KeepKeyPlain<T> extends KeepKey<T> {
   final Object? Function(T value)? toStorage;
 
   @override
-  KeepKeyPlain<T> call(String subKeyName) {
-    final key =
-        KeepKeyPlain<T>(
-            name: subKeyName,
-            removable: removable,
-            useExternal: useExternal,
-            storage: storage,
-            fromStorage: fromStorage,
-            toStorage: toStorage,
-          )
-          ..bind(_keep)
-          .._parent = this;
+  KeepKeyPlain<T> _createSubKey(String subKeyName) {
+    return KeepKeyPlain<T>(
+        name: subKeyName,
+        removable: removable,
+        useExternal: useExternal,
+        storage: storage,
+        fromStorage: fromStorage,
+        toStorage: toStorage,
+      )
+      ..bind(_keep)
+      .._parent = this;
+  }
 
+  @override
+  KeepKeyPlain<T> call(String subKeyName) {
+    final key = _createSubKey(subKeyName);
     keys._register(key);
     return key;
   }

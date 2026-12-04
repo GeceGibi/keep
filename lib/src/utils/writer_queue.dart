@@ -19,14 +19,9 @@ class KeepWriteQueue {
   /// Currently scheduled (timer not yet fired) operations, keyed by `id`.
   final Map<String, _PendingOp<dynamic>> _pendingOps = {};
 
-  /// In-flight operations whose action is currently running, keyed by `id`.
+  /// In-flight or queued-to-run operations whose timer has fired,
+  /// keyed by `id`.
   final Map<String, Future<dynamic>> _activeOperations = {};
-
-  /// Completers from operations that were superseded by a newer pending op for
-  /// the same `id`. They are resolved (with the same result/error) when the
-  /// next successor for that `id` finishes executing, so awaiters see durable
-  /// completion instead of a phantom `null`.
-  final Map<String, List<Completer<dynamic>>> _supersededCompleters = {};
 
   bool _disposed = false;
 
@@ -59,42 +54,84 @@ class KeepWriteQueue {
       return completer.future;
     }
 
-    // Debounce: transfer the previous pending op's completer to the
-    // superseded list. It will be completed when the next successor finishes.
+    // Debounce: carry over the previous pending op's completer (and any
+    // completers it had already superseded) onto this new pending op so they
+    // only resolve when THIS batch's eventual successor finishes — never when
+    // an earlier, already-running operation completes.
+    final superseded = <Completer<dynamic>>[];
     final existing = _pendingOps.remove(id);
     if (existing != null) {
       existing.timer.cancel();
-      _supersededCompleters
-          .putIfAbsent(id, () => <Completer<dynamic>>[])
-          .add(existing.completer);
+      superseded
+        ..addAll(existing.superseded)
+        ..add(existing.completer);
     }
 
     final timer = Timer(delay, () {
-      _pendingOps.remove(id);
-      unawaited(_executeQueued(id, action, completer, onError));
+      final pending = _pendingOps.remove(id);
+      if (pending == null) return;
+      _enqueueActive<T>(
+        id,
+        action,
+        completer,
+        pending.superseded,
+        onError,
+      );
     });
 
-    _pendingOps[id] = _PendingOp(timer: timer, completer: completer);
+    _pendingOps[id] = _PendingOp<T>(
+      timer: timer,
+      completer: completer,
+      superseded: superseded,
+    );
     return completer.future;
   }
 
-  /// Executes [action] sequentially per [id]. Waits for any previous active
-  /// op to finish (ignoring its error), then runs and propagates the result to
-  /// both this op's completer and any superseded completers.
-  Future<void> _executeQueued<T>(
+  /// Synchronously registers the operation in [_activeOperations] before
+  /// awaiting any predecessor, eliminating any gap between `_pendingOps`
+  /// removal and `_activeOperations` registration for [awaitSettled]/[flush].
+  void _enqueueActive<T>(
     String id,
     Future<T> Function() action,
     Completer<T> completer,
+    List<Completer<dynamic>> superseded,
     void Function(KeepException<dynamic> error)? onError,
-  ) async {
+  ) {
     final previousOperation = _activeOperations[id];
-    if (previousOperation != null) {
-      await previousOperation.catchError((Object _) {});
-    }
-
     final currentOperationCompleter = Completer<T>();
     final currentFuture = currentOperationCompleter.future;
     _activeOperations[id] = currentFuture;
+
+    unawaited(
+      _executeQueued<T>(
+        id: id,
+        previousOperation: previousOperation,
+        currentOperationCompleter: currentOperationCompleter,
+        currentFuture: currentFuture,
+        action: action,
+        completer: completer,
+        superseded: superseded,
+        onError: onError,
+      ),
+    );
+  }
+
+  /// Executes [action] sequentially per [id]. Waits for [previousOperation]
+  /// to finish (ignoring its error), then runs and propagates the result to
+  /// both this op's completer and its own [superseded] completers.
+  Future<void> _executeQueued<T>({
+    required String id,
+    required Future<dynamic>? previousOperation,
+    required Completer<T> currentOperationCompleter,
+    required Future<T> currentFuture,
+    required Future<T> Function() action,
+    required Completer<T> completer,
+    required List<Completer<dynamic>> superseded,
+    void Function(KeepException<dynamic> error)? onError,
+  }) async {
+    if (previousOperation != null) {
+      await previousOperation.catchError((Object _) {});
+    }
 
     try {
       final result = await action();
@@ -108,7 +145,7 @@ class KeepWriteQueue {
       // most recent caller Cn. Completing Cn last guarantees that any
       // post-await side effect installed by callers (e.g. cache writes,
       // listener notifications) ends up reflecting the most recent intent.
-      _resolveSuperseded(id, result: result);
+      _resolveSuperseded(superseded, result: result);
       if (!completer.isCompleted) {
         completer.complete(result);
       }
@@ -127,7 +164,7 @@ class KeepWriteQueue {
         currentOperationCompleter.completeError(exception, stackTrace);
       }
       // Same call-order rationale as the success path above.
-      _resolveSuperseded(id, error: exception, stackTrace: stackTrace);
+      _resolveSuperseded(superseded, error: exception, stackTrace: stackTrace);
       if (!completer.isCompleted) {
         completer.completeError(exception, stackTrace);
       }
@@ -138,19 +175,18 @@ class KeepWriteQueue {
     }
   }
 
-  /// Completes any superseded completers waiting on [id] using the successor's
-  /// outcome. Type-unsafe completions (different `T`) fall back to `null` or
-  /// finally to an error if neither is assignable.
+  /// Completes any [superseded] completers belonging to this batch using the
+  /// successor's outcome. Type-unsafe completions (different `T`) fall back to
+  /// `null` or finally to an error if neither is assignable.
   void _resolveSuperseded(
-    String id, {
+    List<Completer<dynamic>> superseded, {
     Object? result,
     Object? error,
     StackTrace? stackTrace,
   }) {
-    final list = _supersededCompleters.remove(id);
-    if (list == null) return;
+    if (superseded.isEmpty) return;
 
-    for (final c in list) {
+    for (final c in superseded) {
       if (c.isCompleted) continue;
       if (error != null) {
         c.completeError(error, stackTrace);
@@ -179,13 +215,18 @@ class KeepWriteQueue {
   /// but must NOT be debounced themselves. Reads call [awaitSettled] then
   /// touch the underlying store directly.
   Future<void> awaitSettled(String id) async {
-    final active = _activeOperations[id];
-    if (active != null) {
-      await active.catchError((Object _) {});
-    }
+    // Check pending first: a pending op's future only resolves after both any
+    // active predecessor and the pending op itself (or its successor) finish.
     final pending = _pendingOps[id];
     if (pending != null) {
       await pending.completer.future.catchError((Object _) => null);
+      return;
+    }
+
+    // No pending op — wait for the tail of the active chain for this id.
+    final active = _activeOperations[id];
+    if (active != null) {
+      await active.catchError((Object _) {});
     }
   }
 
@@ -224,29 +265,30 @@ class KeepWriteQueue {
 
     for (final op in _pendingOps.values) {
       op.timer.cancel();
+      for (final c in op.superseded) {
+        if (!c.isCompleted) {
+          c.completeError(abandoned);
+        }
+      }
       if (!op.completer.isCompleted) {
         op.completer.completeError(abandoned);
       }
     }
     _pendingOps.clear();
 
-    for (final list in _supersededCompleters.values) {
-      for (final c in list) {
-        if (!c.isCompleted) {
-          c.completeError(abandoned);
-        }
-      }
-    }
-    _supersededCompleters.clear();
-
     _activeOperations.clear();
   }
 }
 
-/// Holds a pending debounced operation: its timer and the completer returned
-/// to the original caller of [KeepWriteQueue.run].
+/// Holds a pending debounced operation: its timer, the completer returned to
+/// the caller of [KeepWriteQueue.run], and any earlier completers superseded
+/// by this pending batch.
 class _PendingOp<T> {
-  _PendingOp({required this.timer, required this.completer});
+  _PendingOp({
+    required this.timer,
+    required this.completer,
+    required this.superseded,
+  });
 
   /// The timer that will execute the operation once the debounce delay
   /// elapses. Cancelled when the op is superseded or the queue is disposed.
@@ -257,4 +299,7 @@ class _PendingOp<T> {
   /// superseded, by `KeepWriteQueue._resolveSuperseded` using a later op's
   /// outcome.
   final Completer<T> completer;
+
+  /// Earlier completers superseded within this same debounce batch.
+  final List<Completer<dynamic>> superseded;
 }

@@ -26,6 +26,14 @@ class SubKeyManager<T> extends ChangeNotifier {
   /// In-memory registry of instantiated sub-keys (even if not yet written).
   final Map<String, KeepKey<T>> _instantiatedKeys = {};
 
+  bool _disposed = false;
+
+  void _notifySafe() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   /// A stream of sub-key events (added, removed, cleared).
   Stream<SubKeyEvent> get stream => _controller.stream;
 
@@ -40,7 +48,7 @@ class SubKeyManager<T> extends ChangeNotifier {
       if (!_controller.isClosed) {
         _controller.add(.added);
       }
-      notifyListeners();
+      _notifySafe();
     }
   }
 
@@ -52,7 +60,7 @@ class SubKeyManager<T> extends ChangeNotifier {
       if (!_controller.isClosed) {
         _controller.add(.removed);
       }
-      notifyListeners();
+      _notifySafe();
     }
   }
 
@@ -69,13 +77,13 @@ class SubKeyManager<T> extends ChangeNotifier {
       if (!_parent._keep.onChangeController.isClosed) {
         _parent._keep.onChangeController.add(subKey);
       }
-      subKey.keys.notifyAndClearInstantiated();
+      subKey.notifyAndClearSubKeys();
     }
 
     if (!_controller.isClosed) {
       _controller.add(.cleared);
     }
-    notifyListeners();
+    _notifySafe();
   }
 
   /// Clears all sub-keys associated with the parent key from memory and disk.
@@ -112,7 +120,7 @@ class SubKeyManager<T> extends ChangeNotifier {
         if (!_controller.isClosed) {
           _controller.add(.cleared);
         }
-        notifyListeners();
+        _notifySafe();
       }
     } catch (error, stackTrace) {
       final exception = KeepException<T>(
@@ -181,10 +189,16 @@ class SubKeyManager<T> extends ChangeNotifier {
       }
     }
 
-    // 4. Convert to KeepKey list
+    // 4. Convert to KeepKey list without emitting spurious added events.
+    // Track newly materialized keys silently so bulk clear/dispose still
+    // notifies and cleans up any listeners attached to them.
     final result = <KeepKey<T>>[];
     for (final name in foundNames) {
-      result.add(_parent.call(name));
+      final key = _instantiatedKeys.putIfAbsent(
+        name,
+        () => _parent._createSubKey(name),
+      );
+      result.add(key);
     }
 
     return result;
@@ -192,7 +206,18 @@ class SubKeyManager<T> extends ChangeNotifier {
 
   @override
   void dispose() {
-    _controller.close().ignore();
+    if (_disposed) return;
+    _disposed = true;
+
+    final subKeys = _instantiatedKeys.values.toList();
+    _instantiatedKeys.clear();
+    for (final subKey in subKeys) {
+      subKey.disposeSubKeys();
+    }
+
+    if (!_controller.isClosed) {
+      _controller.close().ignore();
+    }
     super.dispose();
   }
 }

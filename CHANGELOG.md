@@ -1,3 +1,60 @@
+## 1.2.0
+
+This release introduces **Codec V3** (unshifted binary format with IEEE 802.3
+CRC-32 integrity verification and automatic V1/V2 migration) along with
+durability, concurrency, lifecycle, and resource-cleanup fixes. Fully backward
+compatible with existing public APIs and on-disk V1/V2 data.
+
+### Codec V3 & Migration
+
+- **New:** Added `KeepCodecV3` as the default codec (`KeepCodec.current`).
+  Retains Flutter's `StandardMessageCodec` with zero new dependencies, removes
+  `shiftBytes` bit-rotation copies, prefixes entries with a `0x4B` (`'K'`)
+  magic byte, and appends a 4-byte IEEE 802.3 **CRC-32** checksum to detect
+  truncated or corrupted payloads on read.
+- **New:** Internal `main.keep` files now use an unshifted `KEEP` v3 container
+  header, eliminating redundant double bit-rotation passes on batch saves and
+  loads.
+- **Seamless Migration:** Existing V1 and V2 `main.keep` containers and
+  external files are automatically detected and read via `KeepCodec.of`, and
+  transparently upgraded to V3 on subsequent writes.
+- **Bug Fix:** `KeepCodecOf.encode()` now encodes using the detected `codec`
+  instance instead of unconditionally delegating to `KeepCodec.current`.
+
+### Durability & Concurrency
+
+- **Bug Fix:** `KeepWriteQueue` now tracks superseded completers per pending
+  batch rather than in a shared per-key list. Previously, when an active
+  operation finished while a later batch had superseded operations queued, the
+  later batch's callers could resolve prematurely before their successor
+  reached disk.
+- **Bug Fix:** `KeepWriteQueue` now registers operations into active tracking
+  synchronously when a debounce timer fires, eliminating a race window where
+  `awaitSettled` or `flush` could return before a queued operation ran.
+- **Bug Fix:** `KeepInternalStorage.init()` no longer deletes `main.keep` on
+  filesystem/IO errors (errors are surfaced via `onError` and rethrown). On
+  decode corruption, the file is quarantined to `main.keep.corrupt` instead of
+  being permanently deleted so the app still boots cleanly without wiping raw
+  data.
+
+### Storage Lifecycle & Reactivity
+
+- **Bug Fix:** All static key factories (`Keep.kInt`, `Keep.kString`, etc.) now
+  accept `bool? useExternal` instead of defaulting to `false`, so passing a
+  per-key custom `storage` automatically enables external storage as
+  documented.
+- **Bug Fix:** `Keep.init()`, `clear()`, `clearRemovable()`, `flush()`, and
+  `dispose()` now also manage per-key custom `KeepStorage` instances.
+- **Bug Fix:** `SubKeyManager.toList()` no longer emits spurious
+  `SubKeyEvent.added` events or calls `notifyListeners()` when materializing
+  disk-backed sub-keys.
+- **Bug Fix:** `Keep.dispose()` now disposes all created `SubKeyManager`
+  controllers/notifiers and is safe to call more than once (idempotent).
+- **Bug Fix:** `Keep.kBoolSecure` now returns `null` for unexpected/invalid
+  decrypted values instead of silently coercing them to `false`.
+- **Improvement:** Accessing an unbound `KeepKey` (e.g. a `late` field) now
+  throws a descriptive `StateError` instead of a raw `LateInitializationError`.
+
 ## 1.1.0
 
 This release fixes UTF-8 encryption issues, pre-init cache poisoning, sub-key

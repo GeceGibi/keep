@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:keep/keep.dart';
+import 'package:keep/src/codec/codec.dart';
+import 'package:keep/src/utils/utils.dart';
 
 class TestKeep extends Keep {
   TestKeep()
@@ -44,6 +47,86 @@ class TestKeep extends Keep {
     'ext_non_removable',
     useExternal: true,
   );
+
+  final KeepKeySecure<bool> secureFlag = Keep.kBoolSecure('secure_flag');
+}
+
+class _MemoryTestStorage extends KeepStorage {
+  final Map<String, Object?> data = {};
+  int initCount = 0;
+  int clearCount = 0;
+  int clearRemovableCount = 0;
+  int flushCount = 0;
+  int disposeCount = 0;
+
+  @override
+  Future<void> init(Keep keep) async {
+    initCount++;
+  }
+
+  @override
+  V? readSync<V>(KeepKey<dynamic> key) => data[key.storeName] as V?;
+
+  @override
+  FutureOr<V?> read<V>(KeepKey<dynamic> key) => data[key.storeName] as V?;
+
+  @override
+  FutureOr<void> write(KeepKey<dynamic> key, Object? value) {
+    data[key.storeName] = value;
+  }
+
+  @override
+  FutureOr<void> remove(KeepKey<dynamic> key) {
+    data.remove(key.storeName);
+  }
+
+  @override
+  FutureOr<bool> exists(KeepKey<dynamic> key) =>
+      data.containsKey(key.storeName);
+
+  @override
+  bool existsSync(KeepKey<dynamic> key) => data.containsKey(key.storeName);
+
+  @override
+  Future<List<String>> getKeys() async => data.keys.toList();
+
+  @override
+  Future<void> removeKey(String storeName) async {
+    data.remove(storeName);
+  }
+
+  @override
+  Future<void> clearRemovable() async {
+    clearRemovableCount++;
+  }
+
+  @override
+  Future<KeepKeyHeader?> header(String storeName) async => null;
+
+  @override
+  FutureOr<void> clear() {
+    clearCount++;
+    data.clear();
+  }
+
+  @override
+  Future<void> flush() async {
+    flushCount++;
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposeCount++;
+  }
+}
+
+class _CustomStorageKeep extends Keep {
+  _CustomStorageKeep(this.customStorage)
+    : customKey = Keep.kString('custom_key', storage: customStorage),
+      super('CustomStorageKeep');
+
+  final _MemoryTestStorage customStorage;
+  final KeepKeyPlain<String> customKey;
 }
 
 void main() {
@@ -57,8 +140,7 @@ void main() {
   });
 
   tearDown(() async {
-    // Wait for debounced writes to complete
-    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await storage.dispose();
     if (tempDir.existsSync()) {
       await tempDir.delete(recursive: true);
     }
@@ -106,10 +188,14 @@ void main() {
       expect(storage.secureToken.readSync(), 'secret_sync');
     });
 
-    test('Data is actually encrypted in memory check', () {
-      // We verify that it is encrypted by accessing internal storage directly.
-      // This requires either private API access or assumptions.
-      // We cannot test this through the Keep public API, we rely on the encryption interface test.
+    test('Data is actually encrypted on disk', () async {
+      await storage.secureToken.write('my_ultra_secret_token');
+      await storage.flush();
+
+      final file = File('${storage.root.path}/main.keep');
+      expect(file.existsSync(), isTrue);
+      final raw = String.fromCharCodes(file.readAsBytesSync());
+      expect(raw, isNot(contains('my_ultra_secret_token')));
     });
   });
 
@@ -135,7 +221,7 @@ void main() {
       expect(await storage.extSecure.read(), 'super_secret_file');
       expect(storage.extSecure.readSync(), 'super_secret_file');
 
-      // Dosya içeriği şifreli olmalı
+      // File content must be encrypted on disk.
       final file = File(
         '${storage.root.path}/external/${storage.extSecure.storeName}',
       ); // Hashed name
@@ -434,5 +520,267 @@ void main() {
         expect(notified, isTrue);
       },
     );
+
+    test(
+      'Per-key custom storage defaults to external and follows lifecycle',
+      () async {
+        final customStorage = _MemoryTestStorage();
+        final customKeep = _CustomStorageKeep(customStorage);
+
+        expect(customKeep.customKey.useExternal, isTrue);
+
+        await customKeep.init(path: tempDir.path);
+        expect(customStorage.initCount, 1);
+
+        await customKeep.customKey.write('stored_in_custom');
+        expect(customStorage.data.values, contains('stored_in_custom'));
+        expect(await customKeep.customKey.read(), 'stored_in_custom');
+
+        await customKeep.flush();
+        expect(customStorage.flushCount, 1);
+
+        await customKeep.clearRemovable();
+        expect(customStorage.clearRemovableCount, 1);
+
+        await customKeep.clear();
+        expect(customStorage.clearCount, 1);
+        expect(customStorage.data, isEmpty);
+
+        await customKeep.dispose();
+        expect(customStorage.disposeCount, 1);
+      },
+    );
+
+    test(
+      'KeepWriteQueue does not resolve next batch superseded ops when '
+      'active op finishes',
+      () async {
+        final queue = KeepWriteQueue();
+        final op1Gate = Completer<void>();
+        final op3Gate = Completer<void>();
+        var op2Completed = false;
+        var op3Started = false;
+
+        final op1Future = queue.run<String>(
+          id: 'k',
+          action: () async {
+            await op1Gate.future;
+            return 'op1';
+          },
+        );
+
+        // Let op1's zero-delay timer fire so op1 is active.
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // While op1 is active, schedule op2 then supersede it with op3.
+        final op2Future = queue
+            .run<String>(
+              id: 'k',
+              delay: const Duration(milliseconds: 20),
+              action: () async => 'op2',
+            )
+            .then((value) {
+              op2Completed = true;
+              return value;
+            });
+
+        final op3Future = queue.run<String>(
+          id: 'k',
+          delay: const Duration(milliseconds: 20),
+          action: () async {
+            op3Started = true;
+            await op3Gate.future;
+            return 'op3';
+          },
+        );
+
+        // Complete op1 while op3 is still blocked.
+        op1Gate.complete();
+        expect(await op1Future, 'op1');
+
+        // Wait for op3's timer to fire and start executing.
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        expect(op3Started, isTrue);
+        expect(
+          op2Completed,
+          isFalse,
+          reason:
+              'op2 was superseded by op3, so it must NOT complete when op1 '
+              'finishes.',
+        );
+
+        op3Gate.complete();
+        expect(await op2Future, 'op3');
+        expect(await op3Future, 'op3');
+
+        queue.dispose();
+      },
+    );
+
+    test(
+      'KeepWriteQueue.awaitSettled waits for queued op transitioning from '
+      'pending to active',
+      () async {
+        final queue = KeepWriteQueue();
+        final op1Gate = Completer<void>();
+        final op2Gate = Completer<void>();
+        var op2Finished = false;
+
+        final op1Future = queue.run<void>(
+          id: 'k',
+          action: () => op1Gate.future,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // Schedule op2 with zero delay so its timer fires while op1 is still
+        // running, moving it out of `_pendingOps` and queueing behind op1.
+        final op2Future = queue.run<void>(
+          id: 'k',
+          action: () async {
+            await op2Gate.future;
+            op2Finished = true;
+          },
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        var settledDone = false;
+        final settledFuture = queue.awaitSettled('k').then((_) {
+          settledDone = true;
+        });
+
+        op1Gate.complete();
+        await op1Future;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        expect(
+          settledDone,
+          isFalse,
+          reason: 'awaitSettled must wait for op2, not return after op1.',
+        );
+
+        op2Gate.complete();
+        await Future.wait([op2Future, settledFuture]);
+        expect(op2Finished, isTrue);
+        expect(settledDone, isTrue);
+
+        queue.dispose();
+      },
+    );
+
+    test(
+      'SubKeyManager.toList does not emit added events or notifyListeners',
+      () async {
+        final sub = storage.username('disk_only');
+        await sub.write('persisted');
+        await storage.dispose();
+
+        final reopened = TestKeep();
+        await reopened.init(path: tempDir.path);
+
+        final events = <SubKeyEvent>[];
+        var listenerCalls = 0;
+        final subEvents = reopened.username.keys.stream.listen(events.add);
+        reopened.username.keys.addListener(() => listenerCalls++);
+
+        final list = await reopened.username.keys.toList();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(list.map((k) => k.name), contains('disk_only'));
+        expect(events, isEmpty);
+        expect(listenerCalls, 0);
+
+        await subEvents.cancel();
+        await reopened.dispose();
+      },
+    );
+
+    test('Keep.dispose is idempotent and disposes SubKeyManagers', () async {
+      final sub = storage.username('sub_1');
+      await sub.write('hello');
+
+      var streamDone = false;
+      final subStream = storage.username.keys.stream.listen(
+        null,
+        onDone: () => streamDone = true,
+      );
+
+      await storage.dispose();
+      await storage.dispose(); // Must not throw on second dispose.
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(streamDone, isTrue);
+      await subStream.cancel();
+    });
+
+    test(
+      'KeepInternalStorage quarantines corrupt main.keep instead of deleting',
+      () async {
+        await storage.dispose();
+
+        // Write a framed entry with an unsupported codec version (99) so
+        // `_decodeAll` throws KeepException.
+        final bogusPayload = KeepCodec.current.shiftBytes(
+          Uint8List.fromList([99, 0, 0, 0, 0]),
+        );
+        final framed = BytesBuilder()
+          ..addByte(0)
+          ..addByte(0)
+          ..addByte(0)
+          ..addByte(bogusPayload.length)
+          ..add(bogusPayload);
+        final corruptBytes = KeepCodec.current.shiftBytes(framed.toBytes());
+
+        final mainFile = File('${storage.root.path}/main.keep');
+        await mainFile.writeAsBytes(corruptBytes, flush: true);
+
+        final errors = <KeepException<dynamic>>[];
+        final reopened = TestKeep()..onError = errors.add;
+        await reopened.init(path: tempDir.path);
+
+        expect(errors, isNotEmpty);
+        expect(File('${mainFile.path}.corrupt').existsSync(), isTrue);
+        expect(await reopened.counter.read(), isNull);
+        await reopened.dispose();
+      },
+    );
+
+    test(
+      'kBoolSecure returns null for unexpected decrypted values',
+      () async {
+        await storage.secureFlag.write(true);
+        expect(await storage.secureFlag.read(), isTrue);
+
+        await storage.secureFlag.write(false);
+        expect(await storage.secureFlag.read(), isFalse);
+
+        // Directly verify the factory's fromStorage behavior on invalid values.
+        expect(storage.secureFlag.fromStorage('invalid'), isNull);
+        expect(storage.secureFlag.fromStorage(null), isNull);
+        expect(storage.secureFlag.fromStorage('true'), isTrue);
+        expect(storage.secureFlag.fromStorage('false'), isFalse);
+        expect(storage.secureFlag.fromStorage(1), isTrue);
+        expect(storage.secureFlag.fromStorage(0), isFalse);
+      },
+    );
+
+    test('KeepCodecOf.encode uses the detected codec version', () {
+      final v1Bytes = KeepCodec.forVersion(1).encode(
+        storeName: 's',
+        keyName: 'k',
+        value: 'hello',
+        flags: 0,
+      )!;
+      final reEncoded = KeepCodec.of(v1Bytes).encode(
+        storeName: 's',
+        keyName: 'k',
+        value: 'world',
+        flags: 0,
+      )!;
+
+      final decoded = KeepCodec.of(reEncoded).decode();
+      expect(decoded, isNotNull);
+      expect(decoded!.version, 1);
+      expect(decoded.value, 'world');
+    });
   });
 }
